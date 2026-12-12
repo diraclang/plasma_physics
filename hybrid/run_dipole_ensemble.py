@@ -53,6 +53,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sc-r-max", type=float, default=10.0)
     p.add_argument("--sc-z-max", type=float, default=6.0)
     p.add_argument("--electron-temp", type=float, default=0.05)
+    p.add_argument("--electron-closure", choices=["isothermal", "adiabatic"], default="isothermal", help="Electron pressure closure")
+    p.add_argument("--electron-gamma", type=float, default=5.0 / 3.0, help="Adiabatic index for the adiabatic closure and the thermal-energy ledger")
+    p.add_argument("--adiabatic-n-ref", type=float, default=0.0, help="Reference density where p_e = Te*n_ref (0 = mean occupied density at the first step)")
+    p.add_argument("--ledger", action="store_true", help="Record the per-step energy ledger (led_* arrays)")
+    p.add_argument("--hall-consistent", action="store_true", help="Energy-consistent Hall term using the current-weighted electron velocity (needs --with-hall)")
+    p.add_argument("--mimetic-faraday", action="store_true", help="Energy-consistent Faraday update (discrete adjoint of the J curl) with delta-B frozen on the outer boundary cells")
     p.add_argument("--resistivity", type=float, default=0.0)
     p.add_argument("--density-floor", type=float, default=1e-4)
     p.add_argument("--with-hall", action="store_true", help="Enable Hall term in Ohm law")
@@ -130,6 +136,12 @@ def main() -> None:
         nphi=args.sc_nphi,
         particle_weight=args.particle_weight,
         snapshot3d_stride=args.snapshot3d_stride,
+        electron_closure=args.electron_closure,
+        electron_gamma=args.electron_gamma,
+        adiabatic_n_ref=args.adiabatic_n_ref,
+        ledger=args.ledger,
+        hall_consistent=args.hall_consistent,
+        mimetic_faraday=args.mimetic_faraday,
     )
 
     restart_state = None
@@ -176,7 +188,7 @@ def main() -> None:
     extra = {
         key: val
         for key, val in result.items()
-        if key.startswith(("mode_", "snap3d_", "last_")) or key == "nphi"
+        if key.startswith(("mode_", "snap3d_", "last_", "led_")) or key == "nphi"
     }
     np.savez(
         out_path,

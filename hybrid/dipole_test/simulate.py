@@ -97,6 +97,21 @@ class SelfConsistentConfig:
     # Use the parallel Numba kernels for deposit/gather/push when Numba is importable
     # (identical arithmetic to the NumPy path; False forces the NumPy path).
     use_numba: bool = True
+    # Electron closure: "isothermal" (p_e = Te n, original behaviour) or "adiabatic"
+    # (isentropic p_e = Te n_ref (n/n_ref)^gamma; n_ref = 0 -> mean occupied density at
+    # the first step of the run).
+    electron_closure: str = "isothermal"
+    electron_gamma: float = 5.0 / 3.0
+    adiabatic_n_ref: float = 0.0
+    # Record a per-step energy ledger (led_* arrays) in the output.
+    ledger: bool = False
+    # Energy-consistent Hall term: E = -u_e x B - grad(p_e)/(e n_h) with the current-weighted
+    # electron velocity u_e = (n u_i - J/e)/n_h (requires include_hall).
+    hall_consistent: bool = False
+    # Energy-consistent Faraday update: dB/dt = -V^-1 C^T (V E) (discrete adjoint of the curl
+    # that gives J), with delta-B frozen to zero on the outer boundary cells (closed box).
+    # Then dU_B/dt = -sum(V J.E) holds exactly (up to the O(dt^2) Euler term).
+    mimetic_faraday: bool = False
 
 
 @dataclass
@@ -284,6 +299,59 @@ def _grad_axisymmetric(f: np.ndarray, dr: float, dz: float) -> tuple[np.ndarray,
 def _grad_phi(f: np.ndarray, dphi: float) -> np.ndarray:
     """Centred periodic d/dphi along axis 1 of an (nr, nphi, nz) array."""
     return (np.roll(f, -1, axis=1) - np.roll(f, 1, axis=1)) / (2.0 * dphi)
+
+
+def _diff_matrix(n: int, h: float) -> np.ndarray:
+    """Dense matrix of the d/dx stencil used by _grad_axisymmetric (one-sided at the ends)."""
+    d = np.zeros((n, n), dtype=float)
+    d[0, 0], d[0, 1] = -1.0 / h, 1.0 / h
+    for i in range(1, n - 1):
+        d[i, i - 1], d[i, i + 1] = -0.5 / h, 0.5 / h
+    d[-1, -2], d[-1, -1] = -1.0 / h, 1.0 / h
+    return d
+
+
+def _diff_matrix_periodic(n: int, h: float) -> np.ndarray:
+    """Dense matrix of the centred periodic stencil used by _grad_phi."""
+    d = np.zeros((n, n), dtype=float)
+    for i in range(n):
+        d[i, (i + 1) % n] += 0.5 / h
+        d[i, (i - 1) % n] -= 0.5 / h
+    return d
+
+
+def _ax0(m: np.ndarray, a: np.ndarray) -> np.ndarray:
+    return np.einsum("ij,jkl->ikl", m, a)
+
+
+def _ax1(m: np.ndarray, a: np.ndarray) -> np.ndarray:
+    return np.einsum("jm,imk->ijk", m, a)
+
+
+def _ax2(m: np.ndarray, a: np.ndarray) -> np.ndarray:
+    return np.einsum("kl,ijl->ijk", m, a)
+
+
+def _curl_adjoint(
+    gr: np.ndarray,
+    gphi: np.ndarray,
+    gz: np.ndarray,
+    dr_m: np.ndarray,
+    dz_m: np.ndarray,
+    dphi_m: np.ndarray | None,
+    r_inv: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Transpose C^T g of the discrete cylindrical curl C used by _curl_cylindrical.
+
+    C: cr = -Dz aphi + R^-1 Dphi az;  cphi = Dz ar - Dr az;  cz = Dr aphi + R^-1 aphi - R^-1 Dphi ar.
+    """
+    ar = _ax2(dz_m.T, gphi)
+    aphi = -_ax2(dz_m.T, gr) + _ax0(dr_m.T, gz) + r_inv * gz
+    az = -_ax0(dr_m.T, gphi)
+    if dphi_m is not None:
+        ar = ar - _ax1(dphi_m.T, r_inv * gz)
+        az = az + _ax1(dphi_m.T, r_inv * gr)
+    return ar, aphi, az
 
 
 def _curl_cylindrical(
@@ -546,6 +614,16 @@ def run_particle_ensemble_self_consistent(
     dz = float(z_grid[1] - z_grid[0])
     r_safe3 = np.maximum(r_grid, 0.5 * dr)[:, None, None]
 
+    mimetic = bool(self_cfg.mimetic_faraday)
+    if mimetic:
+        dr_m = _diff_matrix(self_cfg.nr, dr)
+        dz_m = _diff_matrix(self_cfg.nz, dz)
+        dphi_m = _diff_matrix_periodic(nphi, dphi) if nphi > 1 else None
+        r_inv3 = 1.0 / r_safe3
+        interior = np.ones((self_cfg.nr, 1, self_cfg.nz), dtype=float)
+        interior[0], interior[-1] = 0.0, 0.0
+        interior[:, :, 0], interior[:, :, -1] = 0.0, 0.0
+
     dipole_moment = np.asarray(run_cfg.dipole_moment, dtype=float)
     omega = np.asarray(run_cfg.omega_vec, dtype=float)
 
@@ -601,6 +679,19 @@ def run_particle_ensemble_self_consistent(
         if restart_state.dbz is not None:
             dbz = _phi_field_from_restart(restart_state.dbz, self_cfg.nr, nphi, self_cfg.nz, "dbz")
 
+    u_bc_removed = 0.0
+    if mimetic:
+        # Closed-box boundary: delta-B on the outermost cell layer (and the axis row) is frozen
+        # at zero.  Energy removed from a restart state by this projection is recorded.
+        vol0 = (2.0 * np.pi / nphi) * r_safe3 * dr * dz
+        e_before = float(np.sum(0.5 / self_cfg.mu0 * (dbr**2 + dbphi**2 + dbz**2) * vol0))
+        dbr *= interior
+        dbphi *= interior
+        dbz *= interior
+        e_after = float(np.sum(0.5 / self_cfg.mu0 * (dbr**2 + dbphi**2 + dbz**2) * vol0))
+        u_bc_removed = e_before - e_after
+        print(f"[mimetic] boundary projection removed U_B = {u_bc_removed:.4e} of {e_before:.4e}", flush=True)
+
     stride_h = max(int(self_cfg.history_stride), 1)
     hist_steps = [s for s in range(ntime) if s % stride_h == 0 or s == ntime - 1]
     hist_index = {s: i for i, s in enumerate(hist_steps)}
@@ -632,6 +723,23 @@ def run_particle_ensemble_self_consistent(
     stride3d = int(self_cfg.snapshot3d_stride) if nphi > 1 else 0
     snap3d_t_idx: list[int] = []
     snap3d: dict[str, list[np.ndarray]] = {"n": [], "dbr": [], "dbphi": [], "dbz": []}
+
+    adiabatic = self_cfg.electron_closure == "adiabatic"
+    if self_cfg.electron_closure not in ("isothermal", "adiabatic"):
+        raise ValueError("electron_closure must be 'isothermal' or 'adiabatic'")
+    n_ref_val = float(self_cfg.adiabatic_n_ref)
+    gamma_e = float(self_cfg.electron_gamma)
+    led_names = (
+        "UB", "Uth", "JE", "P_ion", "P_ion_mot", "P_ion_hall", "P_ion_pe", "P_ion_res",
+        "P_ion_clip", "P_elec", "P_pe_work", "joule", "poynting_out",
+        "JE_mot", "JE_hall", "JE_pe", "JE_res", "JE_clip",
+        "JE_mot_lo", "JE_mot_mid", "JE_mot_hi", "P_ion_hall_lo", "P_ion_hall_mid", "P_ion_hall_hi",
+        "hallA", "hallB_noJclip", "hallB_nolimit", "hallB_neither", "euler",
+        "eclip_frac", "jclip_frac", "floor_frac", "hall_lim_frac",
+    )
+    led = {k: np.zeros(ntime, dtype=float) for k in led_names} if self_cfg.ledger else {}
+    hall_lim_frac = 0.0
+
     def record(step: int, pos_now: np.ndarray, vel_now: np.ndarray, e_cart: np.ndarray, b_cart: np.ndarray) -> None:
         k_now = 0.5 * np.sum(vel_now * vel_now, axis=1)
         k_mean_hist[step] = float(np.mean(k_now))
@@ -710,18 +818,32 @@ def run_particle_ensemble_self_consistent(
         j_r /= self_cfg.mu0
         j_phi /= self_cfg.mu0
         j_z /= self_cfg.mu0
+        if self_cfg.ledger:
+            j_unc = (j_r, j_phi, j_z)
         if self_cfg.j_clip > 0.0:
             j_r = np.clip(j_r, -self_cfg.j_clip, self_cfg.j_clip)
             j_phi = np.clip(j_phi, -self_cfg.j_clip, self_cfg.j_clip)
             j_z = np.clip(j_z, -self_cfg.j_clip, self_cfg.j_clip)
 
-        pe = self_cfg.electron_temp * n_eff
+        if adiabatic:
+            if n_ref_val <= 0.0:
+                occ = n_eff > 10.0 * self_cfg.density_floor
+                n_ref_val = float(n_eff[occ].mean()) if occ.any() else float(n_eff.mean())
+                print(f"[adiabatic] n_ref = {n_ref_val:.4e}", flush=True)
+            pe = self_cfg.electron_temp * n_ref_val * (n_eff / n_ref_val) ** gamma_e
+        else:
+            pe = self_cfg.electron_temp * n_eff
         dpe_dr, dpe_dz = _grad_axisymmetric(pe, dr, dz)
 
         # -u_i x B
         e_r = -(uiphi * bz - uiz * bphi)
         e_phi = -(uiz * br - uir * bz)
         e_z = -(uir * bphi - uiphi * br)
+
+        if self_cfg.ledger:
+            e_mot = (e_r.copy(), e_phi.copy(), e_z.copy())
+        hall_lim_frac = 0.0
+        n_hall_used = n_eff
 
         # Hall term: (J x B) / (e n)
         if self_cfg.include_hall:
@@ -739,33 +861,143 @@ def run_particle_ensemble_self_consistent(
                     / (self_cfg.mu0 * self_cfg.elementary_charge * self_cfg.hall_wdt_max)
                 )
                 n_hall = np.maximum(n_hall, n_whistler)
+            if self_cfg.ledger:
+                hall_lim_frac = float(np.mean(n_hall > np.maximum(n_eff, self_cfg.hall_density_floor) * (1.0 + 1e-12)))
+            n_hall_used = n_hall
             denom = self_cfg.elementary_charge * n_hall
-            e_r += (j_phi * bz - j_z * bphi) / denom
-            e_phi += (j_z * br - j_r * bz) / denom
-            e_z += (j_r * bphi - j_phi * br) / denom
+            if self_cfg.hall_consistent:
+                # Energy-consistent form: E = -u_e x B with the electron velocity built from
+                # the current, u_e = (n u_i - J/e) / n_h.  Raising n_h (floor/whistler limiter)
+                # then changes the electron fluid, not the Hall back-reaction on the ions.
+                ue_r = (n * uir - j_r / self_cfg.elementary_charge) / n_hall
+                ue_phi = (n * uiphi - j_phi / self_cfg.elementary_charge) / n_hall
+                ue_z = (n * uiz - j_z / self_cfg.elementary_charge) / n_hall
+                e_r = -(ue_phi * bz - ue_z * bphi)
+                e_phi = -(ue_z * br - ue_r * bz)
+                e_z = -(ue_r * bphi - ue_phi * br)
+            else:
+                e_r += (j_phi * bz - j_z * bphi) / denom
+                e_phi += (j_z * br - j_r * bz) / denom
+                e_z += (j_r * bphi - j_phi * br) / denom
+
+        if self_cfg.ledger:
+            e_hall_sum = (e_r.copy(), e_phi.copy(), e_z.copy())
 
         # Electron pressure term: -grad(p_e)/(e n)
-        denom = self_cfg.elementary_charge * n_eff
+        denom = self_cfg.elementary_charge * (n_hall_used if self_cfg.hall_consistent else n_eff)
         e_r += -dpe_dr / denom
         e_z += -dpe_dz / denom
         if nphi > 1:
             e_phi += -(_grad_phi(pe, dphi) / r_safe3) / denom
+
+        if self_cfg.ledger:
+            e_pe_sum = (e_r.copy(), e_phi.copy(), e_z.copy())
 
         # Resistive term: eta J
         e_r += self_cfg.resistivity * j_r
         e_phi += self_cfg.resistivity * j_phi
         e_z += self_cfg.resistivity * j_z
 
+        if self_cfg.ledger:
+            e_pre_clip = (e_r.copy(), e_phi.copy(), e_z.copy())
+
         if self_cfg.e_clip > 0.0:
             e_r = np.clip(e_r, -self_cfg.e_clip, self_cfg.e_clip)
             e_phi = np.clip(e_phi, -self_cfg.e_clip, self_cfg.e_clip)
             e_z = np.clip(e_z, -self_cfg.e_clip, self_cfg.e_clip)
 
+        if self_cfg.ledger:
+            vol = (2.0 * np.pi / nphi) * r_safe3 * dr * dz
+            dot = lambda a, b: a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+            u_i = (uir, uiphi, uiz)
+            e_fin = (e_r, e_phi, e_z)
+            e_hall_t = tuple(h - m for h, m in zip(e_hall_sum, e_mot))
+            e_pe_t = tuple(p - h for p, h in zip(e_pe_sum, e_hall_sum))
+            e_res_t = tuple(c - p for c, p in zip(e_pre_clip, e_pe_sum))
+            e_clip_t = tuple(f - c for f, c in zip(e_fin, e_pre_clip))
+            j_unc_t = j_unc
+            led["UB"][step] = float(np.sum(0.5 / self_cfg.mu0 * (dbr**2 + dbphi**2 + dbz**2) * vol))
+            led["Uth"][step] = float(np.sum(pe * vol)) / (gamma_e - 1.0)
+            led["JE"][step] = float(np.sum(dot(j_unc_t, e_fin) * vol))
+            led["P_ion"][step] = float(np.sum(n * dot(u_i, e_fin) * vol))
+            led["P_ion_mot"][step] = float(np.sum(n * dot(u_i, e_mot) * vol))
+            led["P_ion_hall"][step] = float(np.sum(n * dot(u_i, e_hall_t) * vol))
+            led["P_ion_pe"][step] = float(np.sum(n * dot(u_i, e_pe_t) * vol))
+            led["P_ion_res"][step] = float(np.sum(n * dot(u_i, e_res_t) * vol))
+            led["P_ion_clip"][step] = float(np.sum(n * dot(u_i, e_clip_t) * vol))
+            led["P_elec"][step] = led["JE"][step] - led["P_ion"][step]
+            for nm, et in (("mot", e_mot), ("hall", e_hall_t), ("pe", e_pe_t), ("res", e_res_t), ("clip", e_clip_t)):
+                led[f"JE_{nm}"][step] = float(np.sum(dot(j_unc_t, et) * vol))
+            n_hi_thr = self_cfg.hall_density_floor if self_cfg.hall_density_floor > 0.0 else 10.0 * self_cfg.density_floor
+            je_mot_c = dot(j_unc_t, e_mot) * vol
+            p_hall_c = n * dot(u_i, e_hall_t) * vol
+            for nm, msk in (
+                ("lo", n < self_cfg.density_floor),
+                ("mid", (n >= self_cfg.density_floor) & (n < n_hi_thr)),
+                ("hi", n >= n_hi_thr),
+            ):
+                led[f"JE_mot_{nm}"][step] = float(np.sum(je_mot_c[msk]))
+                led[f"P_ion_hall_{nm}"][step] = float(np.sum(p_hall_c[msk]))
+            # Counterfactual ion Hall work: n u_i . (J x B) / (e n_h) with/without the J clip
+            # and with/without the Hall-density floor + whistler limiter.
+            def _hall_work(jj, nh):
+                jxb = (
+                    jj[1] * bz - jj[2] * bphi,
+                    jj[2] * br - jj[0] * bz,
+                    jj[0] * bphi - jj[1] * br,
+                )
+                return float(np.sum(n / (self_cfg.elementary_charge * nh) * dot(u_i, jxb) * vol))
+
+            j_cl = (j_r, j_phi, j_z)
+            led["hallA"][step] = _hall_work(j_cl, n_hall_used)
+            led["hallB_noJclip"][step] = _hall_work(j_unc_t, n_hall_used)
+            led["hallB_nolimit"][step] = _hall_work(j_cl, n_eff)
+            led["hallB_neither"][step] = _hall_work(j_unc_t, n_eff)
+            # Work of the electron-fluid velocity u_e = u_i - J/(e n) against grad p_e.
+            gphi = _grad_phi(pe, dphi) / r_safe3 if nphi > 1 else np.zeros_like(pe)
+            if self_cfg.hall_consistent:
+                ue = tuple((n * ui - jj / self_cfg.elementary_charge) / n_hall_used for ui, jj in zip(u_i, (j_r, j_phi, j_z)))
+            else:
+                ue = tuple(ui - jj / (self_cfg.elementary_charge * n_eff) for ui, jj in zip(u_i, (j_r, j_phi, j_z)))
+            led["P_pe_work"][step] = float(np.sum((ue[0] * dpe_dr + ue[1] * gphi + ue[2] * dpe_dz) * vol))
+            led["joule"][step] = float(np.sum(self_cfg.resistivity * (j_r**2 + j_phi**2 + j_z**2) * vol))
+            # Outward Poynting flux of the perturbation: S = E x dB / mu0.
+            s_r = (e_phi * dbz - e_z * dbphi) / self_cfg.mu0
+            s_z = (e_r * dbphi - e_phi * dbr) / self_cfg.mu0
+            flux = float(np.sum(s_r[-1] * r_grid[-1]) * dphi * dz)
+            if r_grid[0] > 0.0:
+                flux -= float(np.sum(s_r[0] * r_grid[0]) * dphi * dz)
+            flux += float(np.sum((s_z[..., -1] - s_z[..., 0]) * r_safe3[:, :, 0]) * dr * dphi)
+            led["poynting_out"][step] = flux
+            led["eclip_frac"][step] = float(np.mean(
+                (np.abs(e_r) >= self_cfg.e_clip) | (np.abs(e_phi) >= self_cfg.e_clip) | (np.abs(e_z) >= self_cfg.e_clip)
+            )) if self_cfg.e_clip > 0.0 else 0.0
+            led["jclip_frac"][step] = float(np.mean(
+                (np.abs(j_unc_t[0]) > self_cfg.j_clip) | (np.abs(j_unc_t[1]) > self_cfg.j_clip) | (np.abs(j_unc_t[2]) > self_cfg.j_clip)
+            )) if self_cfg.j_clip > 0.0 else 0.0
+            led["floor_frac"][step] = float(np.mean(n < self_cfg.density_floor))
+            led["hall_lim_frac"][step] = hall_lim_frac
+
         if self_cfg.evolve_magnetic and step < run_cfg.steps:
-            curl_er, curl_ephi, curl_ez = _curl_cylindrical(e_r, e_phi, e_z, r_grid, dr, dphi_op, dz)
-            dbr += -run_cfg.dt * curl_er
-            dbphi += -run_cfg.dt * curl_ephi
-            dbz += -run_cfg.dt * curl_ez
+            if mimetic:
+                ct_r, ct_phi, ct_z = _curl_adjoint(
+                    r_safe3 * e_r, r_safe3 * e_phi, r_safe3 * e_z, dr_m, dz_m, dphi_m, r_inv3
+                )
+                ddb_r = -run_cfg.dt * interior * ct_r * r_inv3
+                ddb_phi = -run_cfg.dt * interior * ct_phi * r_inv3
+                ddb_z = -run_cfg.dt * interior * ct_z * r_inv3
+                if self_cfg.ledger:
+                    led["euler"][step] = float(np.sum(
+                        0.5 / self_cfg.mu0 * (ddb_r**2 + ddb_phi**2 + ddb_z**2) * vol
+                    ))
+                dbr += ddb_r
+                dbphi += ddb_phi
+                dbz += ddb_z
+            else:
+                curl_er, curl_ephi, curl_ez = _curl_cylindrical(e_r, e_phi, e_z, r_grid, dr, dphi_op, dz)
+                dbr += -run_cfg.dt * curl_er
+                dbphi += -run_cfg.dt * curl_ephi
+                dbz += -run_cfg.dt * curl_ez
 
         if use_numba:
             fields6 = np.stack([e_r, e_phi, e_z, dbr, dbphi, dbz], axis=-1)
@@ -857,6 +1089,13 @@ def run_particle_ensemble_self_consistent(
         "mode_n_t": mode_n_t,
         "mode_db_t": mode_db_t,
     }
+    if self_cfg.ledger:
+        for key, arr in led.items():
+            out[f"led_{key}"] = arr
+        out["led_K"] = k_mean_hist * n_particles * p_weight
+        out["led_dt"] = np.asarray(run_cfg.dt, dtype=float)
+        out["led_n_ref"] = np.asarray(n_ref_val, dtype=float)
+        out["led_U_bc_removed"] = np.asarray(u_bc_removed, dtype=float)
     if nphi > 1:
         # Full final perturbation fields so a later run can restart with the phi structure.
         out["last_dbr"] = dbr
