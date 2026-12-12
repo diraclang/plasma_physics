@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +72,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--heartbeat-every", type=int, default=0, help="Print progress every N steps in self-consistent mode")
     p.add_argument("--history-stride", type=int, default=1, help="Store particle histories (x, v, K, mu) only every N steps; the last step is always stored (self-consistent mode)")
     p.add_argument("--restart-input", type=str, default=None, help="Existing NPZ to continue from final state")
+    p.add_argument("--restart-state", type=str, default=None, help="Full-state file written by --state-out (exact restart, independent of the history output)")
+    p.add_argument("--state-out", type=str, default=None, help="Write the full final state (all particles, 3D dB, time, adiabatic n_ref) here, atomically, after the output file")
+    p.add_argument("--history-particle-stride", type=int, default=1, help="Store the (x, v, K, mu) histories only for every Nth particle (tracers)")
     p.add_argument("--output", type=str, default="hybrid/output/ensemble.npz")
     return p.parse_args()
 
@@ -142,9 +146,23 @@ def main() -> None:
         ledger=args.ledger,
         hall_consistent=args.hall_consistent,
         mimetic_faraday=args.mimetic_faraday,
+        history_particle_stride=args.history_particle_stride,
     )
 
     restart_state = None
+    if args.restart_state is not None:
+        if args.restart_input is not None:
+            raise SystemExit("use either --restart-input or --restart-state, not both")
+        st = np.load(args.restart_state, allow_pickle=False)
+        restart_state = SelfConsistentRestartState(
+            x=np.asarray(st["x"], dtype=float),
+            v=np.asarray(st["v"], dtype=float),
+            dbr=np.asarray(st["dbr"], dtype=float),
+            dbphi=np.asarray(st["dbphi"], dtype=float),
+            dbz=np.asarray(st["dbz"], dtype=float),
+            time0=float(st["time"]),
+            n_ref=float(st["n_ref"]),
+        )
     if args.restart_input is not None:
         restart = np.load(args.restart_input, allow_pickle=False)
         x_prev = np.asarray(restart["x"], dtype=float)
@@ -182,6 +200,7 @@ def main() -> None:
         )
 
     result = run_particle_ensemble(run_cfg, ens_cfg, sc_cfg, restart_state=restart_state)
+    final_state = result.pop("state", None)
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # Extra 3D / mode-spectrum outputs (only present for self-consistent runs).
@@ -190,8 +209,10 @@ def main() -> None:
         for key, val in result.items()
         if key.startswith(("mode_", "snap3d_", "last_", "led_")) or key == "nphi"
     }
+    # Write to a temporary file and rename so an interrupted run never leaves a truncated output.
+    tmp_out = out_path.with_name(out_path.stem + ".tmp.npz")
     np.savez(
-        out_path,
+        tmp_out,
         **extra,
         t=result["t"],
         x=result["x"],
@@ -215,6 +236,14 @@ def main() -> None:
         omega=args.omega,
         self_consistent=args.self_consistent,
     )
+    os.replace(tmp_out, out_path)
+    if args.state_out is not None and final_state is not None:
+        state_path = Path(args.state_out)
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_state = state_path.with_name(state_path.stem + ".tmp.npz")
+        np.savez(tmp_state, **final_state)
+        os.replace(tmp_state, state_path)
+        print(f"state: {state_path} (t = {final_state['time']:.4f})")
 
     k = result["K"]
     mu = result["mu"]

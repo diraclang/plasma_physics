@@ -112,6 +112,9 @@ class SelfConsistentConfig:
     # that gives J), with delta-B frozen to zero on the outer boundary cells (closed box).
     # Then dU_B/dt = -sum(V J.E) holds exactly (up to the O(dt^2) Euler term).
     mimetic_faraday: bool = False
+    # Store the (x, v, K, mu) histories only for every Nth particle (tracers); 1 = all.  The
+    # global diagnostics (K mean, ledger, modes, snapshots) always use all particles.
+    history_particle_stride: int = 1
 
 
 @dataclass
@@ -122,6 +125,7 @@ class SelfConsistentRestartState:
     dbphi: np.ndarray | None = None
     dbz: np.ndarray | None = None
     time0: float = 0.0
+    n_ref: float | None = None   # adiabatic reference density to keep the closure continuous
 
 
 def run_single_particle(cfg: DipoleRunConfig) -> dict[str, np.ndarray]:
@@ -696,10 +700,12 @@ def run_particle_ensemble_self_consistent(
     hist_steps = [s for s in range(ntime) if s % stride_h == 0 or s == ntime - 1]
     hist_index = {s: i for i, s in enumerate(hist_steps)}
     n_hist = len(hist_steps)
-    xs = np.zeros((n_particles, n_hist, 3), dtype=float)
-    vs = np.zeros((n_particles, n_hist, 3), dtype=float)
-    ks = np.zeros((n_particles, n_hist), dtype=float)
-    mus = np.zeros((n_particles, n_hist), dtype=float)
+    track = slice(0, None, max(int(self_cfg.history_particle_stride), 1))
+    n_track = len(range(*track.indices(n_particles)))
+    xs = np.zeros((n_track, n_hist, 3), dtype=float)
+    vs = np.zeros((n_track, n_hist, 3), dtype=float)
+    ks = np.zeros((n_track, n_hist), dtype=float)
+    mus = np.zeros((n_track, n_hist), dtype=float)
     k_mean_hist = np.zeros(ntime, dtype=float)
     density_mean = np.zeros(ntime, dtype=float)
     dipole_mz_t = np.zeros(ntime, dtype=float)
@@ -728,6 +734,8 @@ def run_particle_ensemble_self_consistent(
     if self_cfg.electron_closure not in ("isothermal", "adiabatic"):
         raise ValueError("electron_closure must be 'isothermal' or 'adiabatic'")
     n_ref_val = float(self_cfg.adiabatic_n_ref)
+    if n_ref_val <= 0.0 and restart_state is not None and restart_state.n_ref is not None:
+        n_ref_val = float(restart_state.n_ref)
     gamma_e = float(self_cfg.electron_gamma)
     led_names = (
         "UB", "Uth", "JE", "P_ion", "P_ion_mot", "P_ion_hall", "P_ion_pe", "P_ion_res",
@@ -746,14 +754,15 @@ def run_particle_ensemble_self_consistent(
         h = hist_index.get(step)
         if h is None:
             return
-        xs[:, h, :] = pos_now
-        vs[:, h, :] = vel_now
-        ks[:, h] = k_now
+        xs[:, h, :] = pos_now[track]
+        vs[:, h, :] = vel_now[track]
+        ks[:, h] = k_now[track]
 
-        bmag = np.linalg.norm(b_cart, axis=1)
-        bhat = np.divide(b_cart, np.maximum(bmag[:, None], 1e-12))
-        vpar = np.sum(vel_now * bhat, axis=1)[:, None] * bhat
-        vperp = vel_now - vpar
+        b_t, v_t = b_cart[track], vel_now[track]
+        bmag = np.linalg.norm(b_t, axis=1)
+        bhat = np.divide(b_t, np.maximum(bmag[:, None], 1e-12))
+        vpar = np.sum(v_t * bhat, axis=1)[:, None] * bhat
+        vperp = v_t - vpar
         mus[:, h] = 0.5 * np.sum(vperp * vperp, axis=1) / np.maximum(bmag, 1e-12)
 
     for step in range(ntime):
@@ -1105,4 +1114,14 @@ def run_particle_ensemble_self_consistent(
         out["snap3d_t_idx"] = np.asarray(snap3d_t_idx, dtype=int)
         for key, arrs in snap3d.items():
             out[f"snap3d_{key}"] = np.asarray(arrs, dtype=np.float32)
+    # Full final state (all particles, 3D perturbation fields) for exact restarts.
+    out["state"] = {
+        "x": x,
+        "v": v,
+        "dbr": dbr,
+        "dbphi": dbphi,
+        "dbz": dbz,
+        "time": float(time0 + run_cfg.steps * run_cfg.dt),
+        "n_ref": float(n_ref_val),
+    }
     return out
