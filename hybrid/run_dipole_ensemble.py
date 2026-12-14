@@ -59,6 +59,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--adiabatic-n-ref", type=float, default=0.0, help="Reference density where p_e = Te*n_ref (0 = mean occupied density at the first step)")
     p.add_argument("--ledger", action="store_true", help="Record the per-step energy ledger (led_* arrays)")
     p.add_argument("--hall-consistent", action="store_true", help="Energy-consistent Hall term using the current-weighted electron velocity (needs --with-hall)")
+    p.add_argument("--faraday-integrator", choices=("euler", "rk4"), default="euler", help="Time integrator for the delta-B update; rk4 requires --mimetic-faraday")
     p.add_argument("--mimetic-faraday", action="store_true", help="Energy-consistent Faraday update (discrete adjoint of the J curl) with delta-B frozen on the outer boundary cells")
     p.add_argument("--resistivity", type=float, default=0.0)
     p.add_argument("--density-floor", type=float, default=1e-4)
@@ -146,6 +147,7 @@ def main() -> None:
         ledger=args.ledger,
         hall_consistent=args.hall_consistent,
         mimetic_faraday=args.mimetic_faraday,
+        faraday_integrator=args.faraday_integrator,
         history_particle_stride=args.history_particle_stride,
     )
 

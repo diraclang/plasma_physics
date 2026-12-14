@@ -112,6 +112,11 @@ class SelfConsistentConfig:
     # that gives J), with delta-B frozen to zero on the outer boundary cells (closed box).
     # Then dU_B/dt = -sum(V J.E) holds exactly (up to the O(dt^2) Euler term).
     mimetic_faraday: bool = False
+    # Time integrator for the delta-B update: "euler" (forward Euler, original) or "rk4"
+    # (classical Runge-Kutta on dB/dt = -curl E[dB] with the ion moments of the step frozen;
+    # requires mimetic_faraday).  Forward Euler adds (1/2)(omega dt)^2 of wave energy per step
+    # to whistler/Hall waves; RK4 does not.
+    faraday_integrator: str = "euler"
     # Store the (x, v, K, mu) histories only for every Nth particle (tracers); 1 = all.  The
     # global diagnostics (K mean, ledger, modes, snapshots) always use all particles.
     history_particle_stride: int = 1
@@ -619,6 +624,11 @@ def run_particle_ensemble_self_consistent(
     r_safe3 = np.maximum(r_grid, 0.5 * dr)[:, None, None]
 
     mimetic = bool(self_cfg.mimetic_faraday)
+    if self_cfg.faraday_integrator not in ("euler", "rk4"):
+        raise ValueError("faraday_integrator must be 'euler' or 'rk4'")
+    rk4 = self_cfg.faraday_integrator == "rk4"
+    if rk4 and not mimetic:
+        raise ValueError("faraday_integrator='rk4' requires mimetic_faraday")
     if mimetic:
         dr_m = _diff_matrix(self_cfg.nr, dr)
         dz_m = _diff_matrix(self_cfg.nz, dz)
@@ -823,17 +833,6 @@ def run_particle_ensemble_self_consistent(
             snap3d["dbphi"].append(dbphi.astype(np.float32))
             snap3d["dbz"].append(dbz.astype(np.float32))
 
-        j_r, j_phi, j_z = _curl_cylindrical(dbr, dbphi, dbz, r_grid, dr, dphi_op, dz)
-        j_r /= self_cfg.mu0
-        j_phi /= self_cfg.mu0
-        j_z /= self_cfg.mu0
-        if self_cfg.ledger:
-            j_unc = (j_r, j_phi, j_z)
-        if self_cfg.j_clip > 0.0:
-            j_r = np.clip(j_r, -self_cfg.j_clip, self_cfg.j_clip)
-            j_phi = np.clip(j_phi, -self_cfg.j_clip, self_cfg.j_clip)
-            j_z = np.clip(j_z, -self_cfg.j_clip, self_cfg.j_clip)
-
         if adiabatic:
             if n_ref_val <= 0.0:
                 occ = n_eff > 10.0 * self_cfg.density_floor
@@ -844,76 +843,110 @@ def run_particle_ensemble_self_consistent(
             pe = self_cfg.electron_temp * n_eff
         dpe_dr, dpe_dz = _grad_axisymmetric(pe, dr, dz)
 
-        # -u_i x B
-        e_r = -(uiphi * bz - uiz * bphi)
-        e_phi = -(uiz * br - uir * bz)
-        e_z = -(uir * bphi - uiphi * br)
+        def ohm(dbr_: np.ndarray, dbphi_: np.ndarray, dbz_: np.ndarray, diag: bool = False):
+            """Electron-fluid Ohm-law E for the perturbation (dbr_, dbphi_, dbz_); the ion moments
+            (n, u_i) and the electron pressure of this step are held fixed.  With `diag` also
+            returns the pieces the energy ledger needs."""
+            br = br0_t[:, None, :] + dbr_
+            bphi = bphi0_t[:, None, :] + dbphi_
+            bz = bz0_t[:, None, :] + dbz_
+            j_r, j_phi, j_z = _curl_cylindrical(dbr_, dbphi_, dbz_, r_grid, dr, dphi_op, dz)
+            j_r /= self_cfg.mu0
+            j_phi /= self_cfg.mu0
+            j_z /= self_cfg.mu0
+            if diag:
+                j_unc = (j_r, j_phi, j_z)
+            if self_cfg.j_clip > 0.0:
+                j_r = np.clip(j_r, -self_cfg.j_clip, self_cfg.j_clip)
+                j_phi = np.clip(j_phi, -self_cfg.j_clip, self_cfg.j_clip)
+                j_z = np.clip(j_z, -self_cfg.j_clip, self_cfg.j_clip)
 
+
+            # -u_i x B
+            e_r = -(uiphi * bz - uiz * bphi)
+            e_phi = -(uiz * br - uir * bz)
+            e_z = -(uir * bphi - uiphi * br)
+
+            if diag:
+                e_mot = (e_r.copy(), e_phi.copy(), e_z.copy())
+            hall_lim_frac = 0.0
+            n_hall_used = n_eff
+
+            # Hall term: (J x B) / (e n)
+            if self_cfg.include_hall:
+                n_hall = np.maximum(n_eff, self_cfg.hall_density_floor)
+                if self_cfg.hall_wdt_max > 0.0:
+                    # Whistler limiter: raise the density seen by the Hall term until
+                    # omega_max*dt <= hall_wdt_max, with omega_max = k_max^2 |B| / (mu0 e n)
+                    # and k_max^2 = pi^2 (1/dr^2 + 1/dz^2 [+ 1/(r dphi)^2 when nphi > 1]).
+                    bmag = np.sqrt(br * br + bphi * bphi + bz * bz)
+                    k2_max = np.pi**2 * (1.0 / dr**2 + 1.0 / dz**2)
+                    if nphi > 1:
+                        k2_max = k2_max + np.pi**2 / (r_safe3 * dphi) ** 2
+                    n_whistler = (
+                        k2_max * run_cfg.dt * bmag
+                        / (self_cfg.mu0 * self_cfg.elementary_charge * self_cfg.hall_wdt_max)
+                    )
+                    n_hall = np.maximum(n_hall, n_whistler)
+                if diag:
+                    hall_lim_frac = float(np.mean(n_hall > np.maximum(n_eff, self_cfg.hall_density_floor) * (1.0 + 1e-12)))
+                n_hall_used = n_hall
+                denom = self_cfg.elementary_charge * n_hall
+                if self_cfg.hall_consistent:
+                    # Energy-consistent form: E = -u_e x B with the electron velocity built from
+                    # the current, u_e = (n u_i - J/e) / n_h.  Raising n_h (floor/whistler limiter)
+                    # then changes the electron fluid, not the Hall back-reaction on the ions.
+                    ue_r = (n * uir - j_r / self_cfg.elementary_charge) / n_hall
+                    ue_phi = (n * uiphi - j_phi / self_cfg.elementary_charge) / n_hall
+                    ue_z = (n * uiz - j_z / self_cfg.elementary_charge) / n_hall
+                    e_r = -(ue_phi * bz - ue_z * bphi)
+                    e_phi = -(ue_z * br - ue_r * bz)
+                    e_z = -(ue_r * bphi - ue_phi * br)
+                else:
+                    e_r += (j_phi * bz - j_z * bphi) / denom
+                    e_phi += (j_z * br - j_r * bz) / denom
+                    e_z += (j_r * bphi - j_phi * br) / denom
+
+            if diag:
+                e_hall_sum = (e_r.copy(), e_phi.copy(), e_z.copy())
+
+            # Electron pressure term: -grad(p_e)/(e n)
+            denom = self_cfg.elementary_charge * (n_hall_used if self_cfg.hall_consistent else n_eff)
+            e_r += -dpe_dr / denom
+            e_z += -dpe_dz / denom
+            if nphi > 1:
+                e_phi += -(_grad_phi(pe, dphi) / r_safe3) / denom
+
+            if diag:
+                e_pe_sum = (e_r.copy(), e_phi.copy(), e_z.copy())
+
+            # Resistive term: eta J
+            e_r += self_cfg.resistivity * j_r
+            e_phi += self_cfg.resistivity * j_phi
+            e_z += self_cfg.resistivity * j_z
+
+            if diag:
+                e_pre_clip = (e_r.copy(), e_phi.copy(), e_z.copy())
+
+            if self_cfg.e_clip > 0.0:
+                e_r = np.clip(e_r, -self_cfg.e_clip, self_cfg.e_clip)
+                e_phi = np.clip(e_phi, -self_cfg.e_clip, self_cfg.e_clip)
+                e_z = np.clip(e_z, -self_cfg.e_clip, self_cfg.e_clip)
+            info = None
+            if diag:
+                info = {
+                    "j_unc": j_unc, "j": (j_r, j_phi, j_z), "e_mot": e_mot, "e_hall_sum": e_hall_sum,
+                    "e_pe_sum": e_pe_sum, "e_pre_clip": e_pre_clip, "hall_lim_frac": hall_lim_frac,
+                    "n_hall_used": n_hall_used,
+                }
+            return (e_r, e_phi, e_z), info
+
+        (e_r, e_phi, e_z), _ohm_info = ohm(dbr, dbphi, dbz, diag=self_cfg.ledger)
         if self_cfg.ledger:
-            e_mot = (e_r.copy(), e_phi.copy(), e_z.copy())
-        hall_lim_frac = 0.0
-        n_hall_used = n_eff
-
-        # Hall term: (J x B) / (e n)
-        if self_cfg.include_hall:
-            n_hall = np.maximum(n_eff, self_cfg.hall_density_floor)
-            if self_cfg.hall_wdt_max > 0.0:
-                # Whistler limiter: raise the density seen by the Hall term until
-                # omega_max*dt <= hall_wdt_max, with omega_max = k_max^2 |B| / (mu0 e n)
-                # and k_max^2 = pi^2 (1/dr^2 + 1/dz^2 [+ 1/(r dphi)^2 when nphi > 1]).
-                bmag = np.sqrt(br * br + bphi * bphi + bz * bz)
-                k2_max = np.pi**2 * (1.0 / dr**2 + 1.0 / dz**2)
-                if nphi > 1:
-                    k2_max = k2_max + np.pi**2 / (r_safe3 * dphi) ** 2
-                n_whistler = (
-                    k2_max * run_cfg.dt * bmag
-                    / (self_cfg.mu0 * self_cfg.elementary_charge * self_cfg.hall_wdt_max)
-                )
-                n_hall = np.maximum(n_hall, n_whistler)
-            if self_cfg.ledger:
-                hall_lim_frac = float(np.mean(n_hall > np.maximum(n_eff, self_cfg.hall_density_floor) * (1.0 + 1e-12)))
-            n_hall_used = n_hall
-            denom = self_cfg.elementary_charge * n_hall
-            if self_cfg.hall_consistent:
-                # Energy-consistent form: E = -u_e x B with the electron velocity built from
-                # the current, u_e = (n u_i - J/e) / n_h.  Raising n_h (floor/whistler limiter)
-                # then changes the electron fluid, not the Hall back-reaction on the ions.
-                ue_r = (n * uir - j_r / self_cfg.elementary_charge) / n_hall
-                ue_phi = (n * uiphi - j_phi / self_cfg.elementary_charge) / n_hall
-                ue_z = (n * uiz - j_z / self_cfg.elementary_charge) / n_hall
-                e_r = -(ue_phi * bz - ue_z * bphi)
-                e_phi = -(ue_z * br - ue_r * bz)
-                e_z = -(ue_r * bphi - ue_phi * br)
-            else:
-                e_r += (j_phi * bz - j_z * bphi) / denom
-                e_phi += (j_z * br - j_r * bz) / denom
-                e_z += (j_r * bphi - j_phi * br) / denom
-
-        if self_cfg.ledger:
-            e_hall_sum = (e_r.copy(), e_phi.copy(), e_z.copy())
-
-        # Electron pressure term: -grad(p_e)/(e n)
-        denom = self_cfg.elementary_charge * (n_hall_used if self_cfg.hall_consistent else n_eff)
-        e_r += -dpe_dr / denom
-        e_z += -dpe_dz / denom
-        if nphi > 1:
-            e_phi += -(_grad_phi(pe, dphi) / r_safe3) / denom
-
-        if self_cfg.ledger:
-            e_pe_sum = (e_r.copy(), e_phi.copy(), e_z.copy())
-
-        # Resistive term: eta J
-        e_r += self_cfg.resistivity * j_r
-        e_phi += self_cfg.resistivity * j_phi
-        e_z += self_cfg.resistivity * j_z
-
-        if self_cfg.ledger:
-            e_pre_clip = (e_r.copy(), e_phi.copy(), e_z.copy())
-
-        if self_cfg.e_clip > 0.0:
-            e_r = np.clip(e_r, -self_cfg.e_clip, self_cfg.e_clip)
-            e_phi = np.clip(e_phi, -self_cfg.e_clip, self_cfg.e_clip)
-            e_z = np.clip(e_z, -self_cfg.e_clip, self_cfg.e_clip)
+            j_unc = _ohm_info["j_unc"]
+            j_r, j_phi, j_z = _ohm_info["j"]
+            e_mot, e_hall_sum, e_pe_sum = _ohm_info["e_mot"], _ohm_info["e_hall_sum"], _ohm_info["e_pe_sum"]
+            e_pre_clip, hall_lim_frac, n_hall_used = _ohm_info["e_pre_clip"], _ohm_info["hall_lim_frac"], _ohm_info["n_hall_used"]
 
         if self_cfg.ledger:
             vol = (2.0 * np.pi / nphi) * r_safe3 * dr * dz
@@ -988,7 +1021,35 @@ def run_particle_ensemble_self_consistent(
             led["hall_lim_frac"][step] = hall_lim_frac
 
         if self_cfg.evolve_magnetic and step < run_cfg.steps:
-            if mimetic:
+            if mimetic and rk4:
+                def faraday_rate(er: np.ndarray, ephi: np.ndarray, ez: np.ndarray):
+                    c_r, c_phi, c_z = _curl_adjoint(
+                        r_safe3 * er, r_safe3 * ephi, r_safe3 * ez, dr_m, dz_m, dphi_m, r_inv3
+                    )
+                    return (-interior * c_r * r_inv3, -interior * c_phi * r_inv3, -interior * c_z * r_inv3)
+
+                dt_f = run_cfg.dt
+                k1 = faraday_rate(e_r, e_phi, e_z)
+                e2, _ = ohm(dbr + 0.5 * dt_f * k1[0], dbphi + 0.5 * dt_f * k1[1], dbz + 0.5 * dt_f * k1[2])
+                k2 = faraday_rate(*e2)
+                e3, _ = ohm(dbr + 0.5 * dt_f * k2[0], dbphi + 0.5 * dt_f * k2[1], dbz + 0.5 * dt_f * k2[2])
+                k3 = faraday_rate(*e3)
+                e4, _ = ohm(dbr + dt_f * k3[0], dbphi + dt_f * k3[1], dbz + dt_f * k3[2])
+                k4 = faraday_rate(*e4)
+                ddb_r, ddb_phi, ddb_z = (
+                    (dt_f / 6.0) * (a + 2.0 * b + 2.0 * c + d) for a, b, c, d in zip(k1, k2, k3, k4)
+                )
+                if self_cfg.ledger:
+                    # Field-update term: U_B(new) - U_B(old) + dt sum(V J.E) with the stage-1 J.E; for
+                    # forward Euler this is exactly (1/2)|dB|^2, here it is the quadrature remainder.
+                    ub_new = float(np.sum(
+                        0.5 / self_cfg.mu0 * ((dbr + ddb_r) ** 2 + (dbphi + ddb_phi) ** 2 + (dbz + ddb_z) ** 2) * vol
+                    ))
+                    led["euler"][step] = ub_new - led["UB"][step] + dt_f * led["JE"][step]
+                dbr += ddb_r
+                dbphi += ddb_phi
+                dbz += ddb_z
+            elif mimetic:
                 ct_r, ct_phi, ct_z = _curl_adjoint(
                     r_safe3 * e_r, r_safe3 * e_phi, r_safe3 * e_z, dr_m, dz_m, dphi_m, r_inv3
                 )
